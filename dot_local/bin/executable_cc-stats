@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""cc-stats — Claude Code usage report (sessions, tokens, estimated $) from local transcripts.
+
+Periods:
+  cc-stats                       # today
+  cc-stats yesterday
+  cc-stats week | last-week      # Monday-based calendar weeks (week = Monday → today)
+  cc-stats month | last-month    # calendar months (month = 1st → today)
+  cc-stats 7d | 30d              # rolling: last N days including today
+  cc-stats 2026-11-01            # one day
+  cc-stats 2026-10               # one calendar month
+  cc-stats 2026-10-01..2026-10-15            # inclusive range
+  cc-stats --from 2026-10-01 [--to 2026-10-15]
+
+Options:
+  -p TEXT       only projects whose name contains TEXT
+  --sort cost   order sessions by cost (default: start time for one day, cost for ranges)
+  --top N       sessions to list (default: all for one day, 25 for ranges; 0 = all)
+  --all         include automated (SDK / `claude -p`) sessions in the session list
+  --by LEVEL    bucket multi-day reports by day | week | month
+                (default: day ≤ 31 days, week ≤ 120 days, else month)
+
+Reads ~/.claude/projects/**/*.jsonl. Costs are API-list-price estimates, not what a
+Pro/Max subscription bills you. Edit PRICES below when rates change.
+"""
+import argparse, glob, json, os, re, shutil, sys
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from datetime import date, datetime, timedelta
+from multiprocessing import get_context
+
+# $ per million tokens: (input, output, cache_read). Cache writes are derived:
+# 5-minute TTL = 1.25x input, 1-hour TTL = 2x input. Fast mode = 2x everything.
+PRICES = {
+    "claude-fable-5-2":  (8.00, 40.00, 0.20),
+    "claude-fable-5-1":  (10.00, 50.00, 0.25),
+    "claude-opus-5-5":   (4.00, 20.00, 0.20),
+    "claude-sonnet-5-5": (2.00, 10.00, 0.10),
+    "<synthetic>":       (0.0, 0.0, 0.0),     # client-generated placeholder messages, never billed
+    "claude-haiku-5-5":  (0.10, 0.50, 0.01),
+    "claude-opus-5":     (5.00, 25.00, 0.50),
+    "claude-sonnet-5":   (2.00, 10.00, 0.20),
+}
+FALLBACK_MODEL = "claude-opus-5-5"   # used for unknown model IDs (flagged in output)
+FAST_MULT = 2.0
+ACTIVE_GAP = 300                     # seconds; longer idle gaps don't count as "active"
+ROOT = os.path.expanduser("~/.claude/projects")
+TOKEN_KEYS = ("input", "output", "cache_read", "write_5m", "write_1h")
+
+TTY = sys.stdout.isatty()
+def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
+bold = lambda s: c("1", s); dim = lambda s: c("2", s); green = lambda s: c("32", s); cyan = lambda s: c("36", s)
+
+
+# ───────────────────────── period parsing ─────────────────────────
+
+def parse_period(spec, frm, to):
+    today = datetime.now().astimezone().date()
+    d = lambda s: datetime.strptime(s, "%Y-%m-%d").date()
+    if frm:
+        return d(frm), d(to) if to else today
+    spec = (spec or "today").lower()
+    if spec == "today":       return today, today
+    if spec == "yesterday":   y = today - timedelta(days=1); return y, y
+    if spec == "week":        return today - timedelta(days=today.weekday()), today
+    if spec == "last-week":
+        start = today - timedelta(days=today.weekday() + 7); return start, start + timedelta(days=6)
+    if spec == "month":       return today.replace(day=1), today
+    if spec == "last-month":
+        end = today.replace(day=1) - timedelta(days=1); return end.replace(day=1), end
+    if m := re.fullmatch(r"(\d+)d", spec):
+        return today - timedelta(days=int(m[1]) - 1), today
+    if ".." in spec:
+        a, b = spec.split("..", 1); return d(a), d(b) if b else today
+    if re.fullmatch(r"\d{4}-\d{2}", spec):
+        start = d(spec + "-01")
+        nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+        return start, min(nxt - timedelta(days=1), today)
+    return d(spec), d(spec)
+
+
+# ───────────────────────── per-file scan (runs in worker processes) ─────────────────────────
+
+def project_name(dirname):
+    home = os.path.expanduser("~").replace("/", "-")
+    name = dirname[len(home):].lstrip("-") if dirname.startswith(home) else dirname.lstrip("-")
+    return name or "~"
+
+
+def prompt_text(msg):
+    """Return the text a human typed, or None for tool results / command wrappers / meta."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        text = content
+    elif isinstance(content, list):
+        blocks = [b for b in content if isinstance(b, dict)]
+        if any(b.get("type") == "tool_result" for b in blocks):
+            return None
+        text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    else:
+        return None
+    text = text.strip()
+    return None if not text or text.startswith("<") else text
+
+
+def token_counts(usage):
+    cc = usage.get("cache_creation") or {}
+    w5 = cc.get("ephemeral_5m_input_tokens") or 0
+    w1 = cc.get("ephemeral_1h_input_tokens") or 0
+    w5 += max((usage.get("cache_creation_input_tokens") or 0) - w5 - w1, 0)  # unlabeled → 5m
+    return (usage.get("input_tokens") or 0, usage.get("output_tokens") or 0,
+            usage.get("cache_read_input_tokens") or 0, w5, w1)
+
+
+def scan_file(job):
+    """Extract compact events from one transcript. Returns None if nothing falls in range."""
+    path, start_ord, end_ord, prefilter = job
+    pat = re.compile(prefilter)
+    parts = os.path.relpath(path, ROOT).split(os.sep)
+    out = {"proj": project_name(parts[0]), "sid": parts[1].removesuffix(".jsonl"),
+           "sub": parts[-1] if len(parts) > 2 else None, "auto": False,
+           "ts": [], "prompts": [], "tools": [], "responses": [], "titles": []}
+    is_sub = out["sub"] is not None
+    with open(path, errors="ignore") as fh:
+        for line in fh:
+            if not pat.search(line):          # cheap: skip lines whose timestamp is out of range
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            ts = d.get("timestamp")
+            if not ts:
+                continue
+            lt = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone()
+            if not start_ord <= lt.toordinal() <= end_ord:
+                continue
+            e = lt.timestamp()
+            out["ts"].append(e)
+            if str(d.get("entrypoint", "")).startswith("sdk"):
+                out["auto"] = True            # launched via the Agent SDK / `claude -p` (hooks, scripts)
+            msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+            typ = d.get("type")
+            if typ == "custom-title" and d.get("customTitle"):
+                out["titles"].append((e, d["customTitle"]))
+            elif typ == "user" and not is_sub and not d.get("isMeta") and not d.get("isSidechain") \
+                    and d.get("promptSource", "typed") not in ("sdk", "system"):
+                text = prompt_text(msg)
+                if text:
+                    out["prompts"].append((d.get("uuid") or f"{path}:{e}", e, re.sub(r"\s+", " ", text)[:300]))
+            elif typ == "assistant":
+                for b in msg.get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        out["tools"].append((b.get("id") or f"{path}:{e}:{len(out['tools'])}", b.get("name", "?")))
+                mid, usage = msg.get("id"), msg.get("usage")
+                if mid and usage:
+                    out["responses"].append((mid, e, msg.get("model", "?"), usage.get("speed") or "standard",
+                                             token_counts(usage)))
+    return out if out["ts"] else None
+
+
+# ───────────────────────── aggregation ─────────────────────────
+
+def cost_of(model, speed, t):
+    pi, po, pcr = PRICES.get(model, PRICES[FALLBACK_MODEL])
+    mult = FAST_MULT if speed == "fast" else 1.0
+    parts = (t[0] * pi, t[1] * po, t[2] * pcr, t[3] * pi * 1.25, t[4] * pi * 2.0)
+    return [p * mult / 1e6 for p in parts]
+
+
+def active_seconds(stamps):
+    stamps = sorted(stamps)
+    return sum(b - a for a, b in zip(stamps, stamps[1:]) if b - a <= ACTIVE_GAP)
+
+
+def collect(start, end, proj_filter):
+    tz_start = datetime.combine(start, datetime.min.time()).astimezone()
+    days = [start + timedelta(n) for n in range((end - start).days + 1)]
+    day_edges = [datetime.combine(dd, datetime.min.time()).astimezone().timestamp() for dd in days]
+    day_of = lambda e: days[max(bisect_right(day_edges, e) - 1, 0)]
+
+    # Prefilter: the record's own UTC date must be within [start-1, end+1] (covers any local offset).
+    utc_days = [(start + timedelta(n)).isoformat() for n in range(-1, (end - start).days + 2)]
+    prefilter = '"timestamp":"(?:' + "|".join(map(re.escape, utc_days)) + ")"
+
+    paths = []
+    for p in glob.glob(f"{ROOT}/**/*.jsonl", recursive=True):
+        if p.endswith("journal.jsonl") or os.path.getmtime(p) < tz_start.timestamp():
+            continue    # last modified before the range began → can't contain in-range records
+        parts = os.path.relpath(p, ROOT).split(os.sep)
+        if len(parts) < 2 or (proj_filter and proj_filter.lower() not in project_name(parts[0]).lower()):
+            continue
+        paths.append(p)
+    paths.sort()
+    jobs = [(p, start.toordinal(), end.toordinal(), prefilter) for p in paths]
+    big = sum(os.path.getsize(p) for p in paths) > 200e6
+    if big:
+        print(dim(f"Scanning {len(paths)} transcripts ({sum(os.path.getsize(p) for p in paths)/1e9:.1f} GB)…"),
+              file=sys.stderr, flush=True)
+        with ProcessPoolExecutor(mp_context=get_context("fork")) as ex:
+            results = list(ex.map(scan_file, jobs, chunksize=4))
+    else:
+        results = list(map(scan_file, jobs))
+
+    S = {}
+    seen_resp, seen_tool, seen_prompt = set(), set(), set()
+    tok, usd = Counter(), Counter()
+    models, tools, unknown = Counter(), Counter(), set()
+    model_tok, model_usd = defaultdict(Counter), defaultdict(Counter)   # (model, speed) → per-kind totals
+    hour_prompts, hour_cost = Counter(), Counter()
+    day = defaultdict(lambda: {"cost": 0.0, "prompts": 0, "ts": [], "sids": set()})
+    all_ts = []
+
+    for r in filter(None, results):
+        s = S.setdefault(r["sid"], {"proj": r["proj"], "ts": [], "prompts": [], "titles": [], "tools": 0,
+                                    "responses": 0, "cost": 0.0, "out": 0, "subagents": set(), "auto": False})
+        s["auto"] |= r["auto"]
+        if r["sub"]:
+            s["subagents"].add(r["sub"])
+        s["ts"] += r["ts"]; s["titles"] += r["titles"]; all_ts += r["ts"]
+        for e in r["ts"]:
+            dd = day[day_of(e)]; dd["ts"].append(e); dd["sids"].add(r["sid"])
+        for uid, e, text in r["prompts"]:
+            if uid in seen_prompt:
+                continue
+            seen_prompt.add(uid); s["prompts"].append((e, text))
+        for tid, name in r["tools"]:
+            if tid in seen_tool:
+                continue
+            seen_tool.add(tid); tools[name] += 1; s["tools"] += 1
+        for mid, e, model, speed, t in r["responses"]:
+            if mid in seen_resp:          # streamed responses repeat per content block; resumes copy history
+                continue
+            seen_resp.add(mid)
+            if model not in PRICES:
+                unknown.add(model)
+            parts = cost_of(model, speed, t); total = sum(parts)
+            key = (model, speed)
+            for k, v, n in zip(TOKEN_KEYS, parts, t):
+                usd[k] += v; tok[k] += n
+                model_usd[key][k] += v; model_tok[key][k] += n
+            models[key] += 1
+            s["responses"] += 1; s["cost"] += total; s["out"] += t[1]
+            lt = datetime.fromtimestamp(e)
+            hour_cost[lt.hour] += total; day[day_of(e)]["cost"] += total
+
+    for sid, s in S.items():
+        s["ts"].sort()
+        s["first"], s["last"] = datetime.fromtimestamp(s["ts"][0]), datetime.fromtimestamp(s["ts"][-1])
+        s["prompts"].sort()
+        s["n_prompts"] = 0 if s["auto"] else len(s["prompts"])
+        s["title"] = (max(s["titles"])[1] if s["titles"] else s["prompts"][0][1] if s["prompts"] else None)
+        if not s["auto"]:
+            for e, _ in s["prompts"]:
+                hour_prompts[datetime.fromtimestamp(e).hour] += 1
+                day[day_of(e)]["prompts"] += 1
+
+    return dict(S=S, tok=tok, usd=usd, models=models, model_tok=model_tok, model_usd=model_usd,
+                tools=tools, unknown=unknown,
+                hour_prompts=hour_prompts, hour_cost=hour_cost, day=day, days=days, all_ts=all_ts)
+
+
+# ───────────────────────── report ─────────────────────────
+
+def fmt_secs(sec):
+    m = int(sec // 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
+
+
+def fmt_tok(n):
+    for unit, div in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if n >= div:
+            return f"{n / div:.1f}{unit}"
+    return str(n)
+
+
+def money(x, w=0, dp=2):
+    return f"{'$' + format(x, f',.{dp}f'):>{w}s}"
+
+
+def section(title):
+    print(f"\n{bold(cyan(title))}")
+
+
+def bar(v, peak, width=30):
+    return green("█" * round(width * v / peak)) if peak else ""
+
+
+def period_table(rows, S, label):
+    """rows: list of (label, [day dicts]) → prints sessions/prompts/active/cost per bucket."""
+    peak = max((sum(d["cost"] for d in ds) for _, ds in rows), default=0)
+    print(dim(f"  {label:16s} {'sess':>5s} {'auto':>5s} {'prompts':>8s} {'active':>7s} {'cost':>10s}"))
+    for name, ds in rows:
+        sids = set().union(*(d["sids"] for d in ds)) if ds else set()
+        auto = sum(1 for x in sids if S[x]["auto"])
+        cost = sum(d["cost"] for d in ds)
+        act = sum(active_seconds(d["ts"]) for d in ds)
+        prompts = sum(d["prompts"] for d in ds)
+        if not sids:
+            print(dim(f"  {name:16s} {'—':>5s}")); continue
+        print(f"  {name:16s} {len(sids) - auto:>5} {auto:>5} {prompts:>8} {fmt_secs(act):>7s} {money(cost, 10)}  {bar(cost, peak)}")
+
+
+def report(start, end, data, sort, top, show_all, by=None):
+    S = data["S"]
+    multi = start != end
+    label = f"{start:%A %Y-%m-%d}" if not multi else f"{start:%a %Y-%m-%d} → {end:%a %Y-%m-%d} ({(end - start).days + 1} days)"
+    if not S:
+        print(f"No Claude Code activity found for {label}."); return
+    width = shutil.get_terminal_size((140, 20)).columns
+    tz_name = datetime.now().astimezone().strftime("UTC%z")
+    total = sum(data["usd"].values())
+    inter = [s for s in S.values() if not s["auto"]]; auto = [s for s in S.values() if s["auto"]]
+    first = min(s["first"] for s in S.values()); last = max(s["last"] for s in S.values())
+    n_sub = sum(len(s["subagents"]) for s in S.values())
+    active_days = [dd for dd in data["days"] if data["day"].get(dd, {}).get("ts")]
+    tfmt = "%a %m-%d %H:%M" if multi else "%H:%M:%S"
+
+    print(bold(f"Claude Code stats — {label} ({tz_name})"))
+
+    section("OVERVIEW")
+    rows = [
+        ("Sessions", f"{len(S)}  = {len(inter)} interactive + {len(auto)} automated (SDK)"
+                     + (f"  (+{n_sub} subagent transcripts)" if n_sub else "")),
+        ("Prompts typed", f"{sum(s['n_prompts'] for s in inter):,}  {dim('(interactive sessions only)')}"),
+        ("Claude responses", f"{sum(s['responses'] for s in S.values()):,}"),
+        ("Tool calls", f"{sum(data['tools'].values()):,}"),
+        ("First / last activity", f"{first:{tfmt}}  →  {last:{tfmt}}"),
+        ("Active time", f"{fmt_secs(active_seconds(data['all_ts']))}  {dim('(any session busy; idle gaps > 5m excluded)')}"),
+        ("Estimated cost", bold(green(money(total))) + f"  = {money(sum(s['cost'] for s in inter))} interactive"
+                           + f" + {money(sum(s['cost'] for s in auto))} automated"),
+    ]
+    if multi:
+        rows.insert(0, ("Active days", f"{len(active_days)} of {len(data['days'])}"))
+        rows.append(("Average per active day", f"{money(total / max(len(active_days), 1))}  ·  "
+                     f"{fmt_secs(active_seconds(data['all_ts']) / max(len(active_days), 1))} active  ·  "
+                     f"{sum(s['n_prompts'] for s in inter) / max(len(active_days), 1):.0f} prompts"))
+    for k, v in rows:
+        print(f"  {k:24s} {v}")
+
+    if multi:
+        n = len(data["days"])
+        by = by or ("day" if n <= 31 else "week" if n <= 120 else "month")
+        bucket_key, fmt, head = {
+            "day":   (lambda dd: dd, lambda k: f"{k:%a %Y-%m-%d}", "day"),
+            "week":  (lambda dd: dd - timedelta(days=dd.weekday()), lambda k: f"wk {k:%G-W%V} {k:%m-%d}", "week (Mon)"),
+            "month": (lambda dd: dd.replace(day=1), lambda k: f"{k:%Y-%m %b}", "month"),
+        }[by]
+        buckets = defaultdict(list)
+        for dd in data["days"]:
+            buckets[bucket_key(dd)].append(dd)
+        section(f"BY {by.upper()}")
+        period_table([(fmt(k), [data["day"][dd] for dd in dds if dd in data["day"]])
+                      for k, dds in sorted(buckets.items())], S, head)
+
+    section("TOKENS & COST")
+    labels = [("cache_read", "Cache read"), ("output", "Output"), ("write_1h", "Cache write (1h)"),
+              ("write_5m", "Cache write (5m)"), ("input", "Uncached input")]
+    print(dim(f"  {'':18s} {'tokens':>15s} {'cost':>11s} {'share':>7s}"))
+    for k, name in labels:
+        share = data["usd"][k] / total if total else 0
+        print(f"  {name:18s} {data['tok'][k]:>15,} {money(data['usd'][k], 11)} {share:>7.1%}")
+    no_cache = sum(data["tok"][k] for k in ("input", "cache_read", "write_5m", "write_1h"))
+    pi = PRICES[FALLBACK_MODEL][0]
+    print(dim(f"  Without caching, input alone would be ≈ {money(no_cache * pi / 1e6, dp=0)} at ${pi}/MTok."))
+
+    section("MODELS")
+    mu, mt = data["model_usd"], data["model_tok"]
+    mcost = {key: sum(mu[key].values()) for key in data["models"]}
+    peak = max(mcost.values(), default=0)
+    print(dim(f"  {'model':22s} {'speed':8s} {'resp':>7s} {'in tok':>8s} {'out tok':>8s} {'cache rd':>10s} "
+              f"{'in+write':>10s} {'output':>10s} {'cost':>10s} {'share':>6s} {'$/resp':>7s}"))
+    for key in sorted(data["models"], key=lambda k: (-mcost[k], -data["models"][k])):
+        model, speed = key
+        n, u, t = data["models"][key], mu[key], mt[key]
+        in_tok = t["input"] + t["cache_read"] + t["write_5m"] + t["write_1h"]
+        in_write = u["input"] + u["write_5m"] + u["write_1h"]
+        flag = dim("  (unknown price → billed as " + FALLBACK_MODEL + ")") if model in data["unknown"] else ""
+        print(f"  {model[:22]:22s} {speed:8s} {n:>7,} {fmt_tok(in_tok):>8s} {fmt_tok(t['output']):>8s} "
+              f"{money(u['cache_read'], 10)} {money(in_write, 10)} {money(u['output'], 10)} "
+              f"{money(mcost[key], 10)} {(mcost[key] / total if total else 0):>6.1%} {money(mcost[key] / n, 7)}"
+              f"  {bar(mcost[key], peak, 16)}{flag}")
+    print(dim("  in tok = uncached + cache read + cache write;  in+write = uncached input + cache writes"))
+
+    section("PROJECTS")
+    per = defaultdict(Counter)
+    for s in S.values():
+        p = per[s["proj"]]; p["cost"] += s["cost"]; p["tools"] += s["tools"]; p["out"] += s["out"]
+        if s["auto"]:
+            p["auto"] += 1; p["auto_cost"] += s["cost"]
+        else:
+            p["sessions"] += 1; p["prompts"] += s["n_prompts"]
+    pw = min(max(len(p) for p in per), 36) + 2
+    print(dim(f"  {'project':{pw}s} {'sess':>5s} {'auto':>5s} {'prompts':>8s} {'tools':>6s} {'out tok':>8s} "
+              f"{'auto $':>9s} {'cost':>10s}"))
+    for name, p in sorted(per.items(), key=lambda x: -x[1]["cost"]):
+        name = name if len(name) <= pw - 2 else "…" + name[-(pw - 3):]
+        print(f"  {name:{pw}s} {p['sessions']:>5} {p['auto']:>5} {p['prompts']:>8} {p['tools']:>6} "
+              f"{fmt_tok(p['out']):>8s} {money(p['auto_cost'], 9)} {money(p['cost'], 10)}")
+
+    # Session list
+    sort = sort or ("cost" if multi else "start")
+    top = (25 if multi else 0) if top is None else top
+    pool = [s for s in S.values() if show_all or not s["auto"]]
+    pool.sort(key=(lambda s: -s["cost"]) if sort == "cost" else (lambda s: s["first"]))
+    listed = pool[:top] if top else pool
+    scope = "all" if show_all else "interactive — --all includes automated"
+    shown = f"top {len(listed)} of {len(pool)} by {sort}" if len(listed) < len(pool) else f"{len(pool)}, by {sort}"
+    section(f"SESSIONS  ({scope}; {shown})")
+    pw = min(max([len(s["proj"]) for s in listed] or [7]), 26)
+    sw = len(f"{first:{tfmt}}")
+    head = (f"  {'start':{sw}s} {'end':8s} {'dur':>6s} {'active':>6s} {'project':{pw}s} {'pr':>3s} "
+            f"{'tools':>5s} {'cost':>8s}  ")
+    print(dim(head + "first prompt / title"))
+    title_w = max(width - len(head) - 1, 20)
+    for s in listed:
+        title = s["title"] or "(no prompt — resumed/command only)"
+        if s["auto"]:
+            title = "[auto] " + title
+        if s["subagents"]:
+            title = f"[+{len(s['subagents'])} agents] " + title
+        title = title if len(title) <= title_w else title[: title_w - 1] + "…"
+        span_days = (s["last"].date() - s["first"].date()).days
+        end_s = f"{s['last']:%H:%M}" + (f" +{span_days}d" if span_days else "") if multi else f"{s['last']:%H:%M:%S}"
+        print(f"  {s['first']:{tfmt}} {end_s:8s} {fmt_secs((s['last'] - s['first']).total_seconds()):>6s} "
+              f"{fmt_secs(active_seconds(s['ts'])):>6s} {s['proj'][:pw]:{pw}s} {s['n_prompts']:>3} {s['tools']:>5} "
+              f"{money(s['cost'], 8)}  {title}")
+    hidden = [s for s in pool if s not in listed]
+    if hidden:
+        print(dim(f"  … {len(hidden)} more listed sessions, {money(sum(s['cost'] for s in hidden))} (use --top 0)"))
+    if auto and not show_all:
+        print(dim(f"  … plus {len(auto)} automated sessions, {money(sum(s['cost'] for s in auto))}"))
+
+    section("TOP TOOLS")
+    for name, n in data["tools"].most_common(10):
+        print(f"  {name:45s} {n:>7,}")
+
+    section("BY HOUR OF DAY" + (" (all days combined)" if multi else ""))
+    hours = sorted(set(data["hour_prompts"]) | set(data["hour_cost"]))
+    peak = max(data["hour_cost"].values(), default=0)
+    print(dim(f"  {'hour':5s} {'prompts':>7s} {'cost':>10s}"))
+    for h in hours:
+        print(f"  {h:02d}:00 {data['hour_prompts'][h]:>7} {money(data['hour_cost'][h], 10)}  {bar(data['hour_cost'][h], peak)}")
+
+    print(dim("\nCosts are API-list-price estimates; subscription plans aren't billed per token."))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Claude Code usage report.",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
+    ap.add_argument("period", nargs="?", help="today | yesterday | week | last-week | month | last-month | "
+                                              "Nd | YYYY-MM-DD | YYYY-MM | START..END")
+    ap.add_argument("--from", dest="frm", metavar="YYYY-MM-DD", help="range start (inclusive)")
+    ap.add_argument("--to", metavar="YYYY-MM-DD", help="range end (inclusive, default today)")
+    ap.add_argument("-p", "--project", help="only projects whose name contains this text")
+    ap.add_argument("--sort", choices=["start", "cost"], help="session order")
+    ap.add_argument("--top", type=int, help="number of sessions to list (0 = all)")
+    ap.add_argument("--all", action="store_true", help="include automated SDK sessions in the session list")
+    ap.add_argument("--by", choices=["day", "week", "month"], help="bucket size for multi-day reports")
+    a = ap.parse_args()
+    try:
+        start, end = parse_period(a.period, a.frm, a.to)
+    except ValueError:
+        ap.error(f"unrecognised period: {a.period or a.frm}")
+    if start > end:
+        ap.error("range start is after its end")
+    report(start, end, collect(start, end, a.project), a.sort, a.top, a.all, a.by)
+
+
+if __name__ == "__main__":
+    main()
