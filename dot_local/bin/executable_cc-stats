@@ -19,19 +19,22 @@ Options:
   --all         include automated (SDK / `claude -p`) sessions in the session list
   --by LEVEL    bucket multi-day reports by day | week | month
                 (default: day ≤ 31 days, week ≤ 120 days, else month)
+  --refresh-prices  refetch the price table from models.dev now (otherwise cached for 24h)
 
 Reads ~/.claude/projects/**/*.jsonl. Costs are API-list-price estimates, not what a
-Pro/Max subscription bills you. Edit PRICES below when rates change.
+Pro/Max subscription bills you. Prices come from https://models.dev (cached in
+~/.cache/cc-stats/prices.json for 24h); the PRICES table below is only an offline fallback.
 """
-import argparse, glob, json, os, re, shutil, sys
+import argparse, glob, json, os, re, shutil, sys, tempfile, time, urllib.request
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, datetime, timedelta
 from multiprocessing import get_context
 
-# $ per million tokens: (input, output, cache_read). Cache writes are derived:
-# 5-minute TTL = 1.25x input, 1-hour TTL = 2x input. Fast mode = 2x everything.
+# Offline fallback, $ per million tokens: (input, output, cache_read). Overlaid at startup by
+# models.dev prices (see load_prices). Without models.dev data, cache writes are derived
+# (5-minute TTL = 1.25x input) and fast mode = FAST_MULT x everything. 1-hour writes are always 2x input.
 PRICES = {
     "claude-fable-5-2":  (8.00, 40.00, 0.20),
     "claude-fable-5-1":  (10.00, 50.00, 0.25),
@@ -44,6 +47,12 @@ PRICES = {
 }
 FALLBACK_MODEL = "claude-opus-5-5"   # used for unknown model IDs (flagged in output)
 FAST_MULT = 2.0
+PRICES_URL = "https://models.dev/api.json"
+PRICES_TTL = 24 * 3600
+PRICES_CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                            "cc-stats", "prices.json")
+RICH = {}            # model → {"cost": {...}, "fast": {...}|None, "tiers": [...]} from models.dev
+PRICE_SOURCE = "built-in table"
 ACTIVE_GAP = 300                     # seconds; longer idle gaps don't count as "active"
 ROOT = os.path.expanduser("~/.claude/projects")
 TOKEN_KEYS = ("input", "output", "cache_read", "write_5m", "write_1h")
@@ -51,6 +60,66 @@ TOKEN_KEYS = ("input", "output", "cache_read", "write_5m", "write_1h")
 TTY = sys.stdout.isatty()
 def c(code, s): return f"\033[{code}m{s}\033[0m" if TTY else s
 bold = lambda s: c("1", s); dim = lambda s: c("2", s); green = lambda s: c("32", s); cyan = lambda s: c("36", s)
+
+
+# ───────────────────────── prices (models.dev + local cache) ─────────────────────────
+
+def fetch_prices():
+    """Download models.dev and keep only the Anthropic price fields."""
+    req = urllib.request.Request(PRICES_URL, headers={"User-Agent": "cc-stats"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        data = json.load(r)
+    models = {}
+    for mid, m in (data.get("anthropic") or {}).get("models", {}).items():
+        cost = m.get("cost") or {}
+        if not all(isinstance(cost.get(k), (int, float)) for k in ("input", "output")):
+            continue
+        fast = ((m.get("experimental") or {}).get("modes") or {}).get("fast", {}).get("cost")
+        models[mid] = {"cost": {k: v for k, v in cost.items() if k != "tiers"},
+                       "fast": fast, "tiers": cost.get("tiers") or []}
+    if not models:
+        raise ValueError("no Anthropic models in response")
+    return {"fetched_at": time.time(), "source": PRICES_URL, "models": models}
+
+
+def read_cache():
+    try:
+        with open(PRICES_CACHE) as fh:
+            c = json.load(fh)
+        return c if isinstance(c.get("models"), dict) and c["models"] else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def write_cache(c):
+    os.makedirs(os.path.dirname(PRICES_CACHE), exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(PRICES_CACHE), suffix=".tmp")
+    with os.fdopen(fd, "w") as fh:
+        json.dump(c, fh)
+    os.replace(tmp, PRICES_CACHE)          # atomic: a crash never leaves a half-written cache
+
+
+def load_prices(force=False):
+    """Overlay models.dev prices on PRICES. Order: fresh cache → fetch → stale cache → built-ins."""
+    global PRICE_SOURCE
+    cache = read_cache()
+    age = time.time() - cache["fetched_at"] if cache else None
+    if force or cache is None or age > PRICES_TTL:
+        try:
+            cache = fetch_prices(); age = 0
+            write_cache(cache)
+        except Exception as e:     # offline, blocked, bad JSON… keep whatever we had
+            msg = f"could not fetch prices from models.dev ({type(e).__name__}: {e})"
+            print(dim(f"cc-stats: {msg}; using " + ("cached prices" if cache else "built-in table")),
+                  file=sys.stderr)
+    if not cache:
+        return
+    for mid, m in cache["models"].items():
+        cost = m["cost"]
+        PRICES[mid] = (cost["input"], cost["output"], cost.get("cache_read", cost["input"] * 0.1))
+        RICH[mid] = m
+    when = datetime.fromtimestamp(cache["fetched_at"]).strftime("%Y-%m-%d %H:%M")
+    PRICE_SOURCE = f"models.dev, fetched {when}" + (" (stale)" if age > PRICES_TTL else "")
 
 
 # ───────────────────────── period parsing ─────────────────────────
@@ -162,11 +231,34 @@ def scan_file(job):
 
 # ───────────────────────── aggregation ─────────────────────────
 
+def rates(model, speed, prompt_tokens):
+    """→ (input, output, cache_read, cache_write_5m, cache_write_1h) $/MTok for one response."""
+    if model not in PRICES:
+        model = FALLBACK_MODEL
+    m = RICH.get(model)
+    if not m:                                   # built-in table only
+        pi, po, pcr = PRICES[model]
+        mult = FAST_MULT if speed == "fast" else 1.0
+        return tuple(x * mult for x in (pi, po, pcr, pi * 1.25, pi * 2.0))
+    cost, mult = m["cost"], 1.0
+    if speed == "fast":
+        if m.get("fast"):
+            cost = m["fast"]
+        else:
+            mult = FAST_MULT
+    # Long-context tiers (e.g. Haiku 5.5 above 100K prompt tokens): the highest tier exceeded wins.
+    for tier in sorted(m.get("tiers") or [], key=lambda x: x.get("tier", {}).get("size", 0)):
+        info = tier.get("tier") or {}
+        if info.get("type") == "context" and prompt_tokens > info.get("size", float("inf")):
+            cost = tier
+    pi = cost["input"]
+    r = (pi, cost["output"], cost.get("cache_read", pi * 0.1), cost.get("cache_write", pi * 1.25), pi * 2.0)
+    return tuple(x * mult for x in r)
+
+
 def cost_of(model, speed, t):
-    pi, po, pcr = PRICES.get(model, PRICES[FALLBACK_MODEL])
-    mult = FAST_MULT if speed == "fast" else 1.0
-    parts = (t[0] * pi, t[1] * po, t[2] * pcr, t[3] * pi * 1.25, t[4] * pi * 2.0)
-    return [p * mult / 1e6 for p in parts]
+    r = rates(model, speed, t[0] + t[2] + t[3] + t[4])
+    return [n * p / 1e6 for n, p in zip(t, r)]
 
 
 def active_seconds(stamps):
@@ -444,6 +536,7 @@ def report(start, end, data, sort, top, show_all, by=None):
         print(f"  {h:02d}:00 {data['hour_prompts'][h]:>7} {money(data['hour_cost'][h], 10)}  {bar(data['hour_cost'][h], peak)}")
 
     print(dim("\nCosts are API-list-price estimates; subscription plans aren't billed per token."))
+    print(dim(f"Prices: {PRICE_SOURCE}  (--refresh-prices to refetch)"))
 
 
 def main():
@@ -458,6 +551,7 @@ def main():
     ap.add_argument("--top", type=int, help="number of sessions to list (0 = all)")
     ap.add_argument("--all", action="store_true", help="include automated SDK sessions in the session list")
     ap.add_argument("--by", choices=["day", "week", "month"], help="bucket size for multi-day reports")
+    ap.add_argument("--refresh-prices", action="store_true", help="refetch prices from models.dev now")
     a = ap.parse_args()
     try:
         start, end = parse_period(a.period, a.frm, a.to)
@@ -465,6 +559,7 @@ def main():
         ap.error(f"unrecognised period: {a.period or a.frm}")
     if start > end:
         ap.error("range start is after its end")
+    load_prices(force=a.refresh_prices)
     report(start, end, collect(start, end, a.project), a.sort, a.top, a.all, a.by)
 
 
