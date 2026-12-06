@@ -25,3 +25,15 @@ vim.api.nvim_create_autocmd("FileType", {
     vim.diagnostic.enable(false, { bufnr = args.buf })
   end,
 })
+
+-- Go uses real tabs (gofmt); display them 4 columns wide instead of LazyVim's 2
+vim.api.nvim_create_autocmd("FileType", {
+  group = vim.api.nvim_create_augroup("go_tab_width", { clear = true }),
+  pattern = { "go", "gomod", "gowork", "gotmpl" },
+  callback = function()
+    vim.opt_local.tabstop = 4
+    vim.opt_local.shiftwidth = 4
+    vim.opt_local.softtabstop = 4
+    vim.opt_local.expandtab = false
+  end,
+})
