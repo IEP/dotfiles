@@ -4,12 +4,30 @@ rex.action{
   title    = "Git Diff View",
   keywords = "git diff review",
   run      = function(ctx, args)
-    -- Ask the focused terminal for its working directory.
+    -- Work out the focused terminal's directory. A shell reports it (pwd),
+    -- but a program started directly, such as claude, doesn't, so fall back
+    -- to the working directory of the process running in the terminal.
+    local term = "com.superlogical.terminal"
+    local function call(method)
+      local ok, r = pcall(rex.block.call, term, method, { block_id = ctx.block_id })
+      if ok and type(r) == "table" then return r end
+    end
     local cwd
     if ctx.block_id then
-      local ok, r = pcall(rex.block.call, "com.superlogical.terminal", "pwd",
-        { block_id = ctx.block_id })
-      if ok and type(r) == "table" and r.pwd and r.pwd ~= "" then cwd = r.pwd end
+      local p = call("pwd")
+      if p and p.pwd and p.pwd ~= "" then cwd = p.pwd end
+      if not cwd then
+        local proc = call("process") or {}
+        local fg, child = proc.foreground or {}, proc.child or {}
+        cwd = fg.cwd or child.cwd
+      end
+    end
+
+    -- Fail loudly instead of opening a tab that exits straight away.
+    local r = rex.exec({ "git", "rev-parse", "--show-toplevel" },
+      { cwd = cwd or os.getenv("HOME"), timeout = 5 })
+    if r == nil or not r.ok then
+      error("Git Diff View: not a git repository: " .. (cwd or "~"), 0)
     end
 
     local w, err = rex.session.new_window{
