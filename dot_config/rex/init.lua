@@ -111,3 +111,10 @@ tab_command{
   key     = "cmd+shift+g",
   git     = true,
 }
+
+tab_command{
+  name    = "nvim",
+  title   = "Neovim",
+  command = { "nvim" },
+  key     = "cmd+shift+e",
+}
