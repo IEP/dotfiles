@@ -50,7 +50,7 @@ end
 --   tab_command{
 --     name    = "git_diff_view",                -- action name: a-z, 0-9, _
 --     command = { "git-diff-view", "--tui" },   -- program and its arguments
---     key     = "cmd+shift+g",                  -- optional shortcut
+--     key     = "alt+cmd+g",                  -- optional shortcut
 --     title   = "Git Diff View",                -- optional, derived from name
 --     git     = true,                           -- optional, require a git repo
 --   }
@@ -108,7 +108,7 @@ end
 tab_command{
   name    = "git_diff_view",
   command = { "git-diff-view", "--tui" },
-  key     = "cmd+shift+g",
+  key     = "alt+cmd+g",
   git     = true,
 }
 
