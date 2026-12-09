@@ -6,21 +6,23 @@
 
 local HOME = os.getenv("HOME")
 
--- Rex doesn't read ~/.zshrc, so give launched programs (and the programs
--- they start) the PATH an interactive shell would have.
-local PATH = table.concat({
-  HOME .. "/.bun/bin",
-  HOME .. "/.local/bin",
-  HOME .. "/go/bin",
-  HOME .. "/.cargo/bin",
-  "/opt/homebrew/bin",
-  "/opt/homebrew/sbin",
-  "/usr/local/bin",
-  "/usr/bin",
-  "/bin",
-  "/usr/sbin",
-  "/sbin",
-}, ":")
+-- Rex doesn't read ~/.zshrc, so ask the login shell for the PATH a new
+-- terminal tab would have. Starting the shell is slow, so it's done once and
+-- cached until `rex config reload`. The markers skip anything the shell's
+-- startup files print.
+local login_path
+local function shell_path()
+  if login_path then return login_path end
+  local shell = os.getenv("SHELL") or "/bin/zsh"
+  local r = rex.exec({ shell, "-lic", 'printf "__REXPATH__%s__END__" "$PATH"' },
+    { cwd = HOME, timeout = 15 })
+  local p = r and r.ok and r.stdout and r.stdout:match("__REXPATH__(.-)__END__")
+  if p and p ~= "" then
+    login_path = p
+    return p
+  end
+  return os.getenv("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
+end
 
 local TERMINAL = "com.superlogical.terminal"
 
@@ -62,6 +64,7 @@ local function tab_command(spec)
     keywords = spec.keywords or table.concat(spec.command, " "),
     run      = function(ctx, args)
       local cwd = focused_cwd(ctx) or HOME
+      local PATH = shell_path()
       local env = { PATH = PATH }
 
       -- Fail loudly instead of opening a tab that exits straight away.
